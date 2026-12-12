@@ -18,9 +18,9 @@ import {
 } from "psyflow-web";
 
 import configText from "./config/config.yaml?raw";
-import { Controller } from "./src/controller";
+import type { TrialSpec } from "./src/controller";
 import { run_trial } from "./src/run_trial";
-import { generate_mcgurk_conditions, summarizeBlock, summarizeOverall } from "./src/utils";
+import { generate_mcgurk_conditions, summarize } from "./src/utils";
 
 const audioBaAsset = new URL("./assets/audio/ba.wav", import.meta.url).href;
 const audioDaAsset = new URL("./assets/audio/da.wav", import.meta.url).href;
@@ -55,6 +55,7 @@ function buildWaitTrial(
     trial_index: meta.trial_index,
     condition: meta.condition
   });
+  trial.excludeFromReduced();
   trial.unit(unitLabel).addStim(...stimInputs).waitAndContinue();
   return trial.build();
 }
@@ -62,10 +63,34 @@ function buildWaitTrial(
 export async function run(root: HTMLElement): Promise<void> {
   const parsed = parsePsyflowConfig(configText, import.meta.url);
   patchAudioAssets(parsed.stim_config);
+  const assets: Record<string, string> = {
+    mouth_neutral: new URL("./assets/visual/neutral.png", import.meta.url).href,
+    mouth_dental: new URL("./assets/visual/dental.png", import.meta.url).href,
+    mouth_closed: new URL("./assets/visual/closed.png", import.meta.url).href,
+    mouth_open: new URL("./assets/visual/open.png", import.meta.url).href
+  };
+  await Promise.all(Object.entries(assets).map(async ([key, url]) => {
+    const spec = parsed.stim_config[key];
+    if (spec?.type !== "image") throw new Error("Missing mouth pose " + key);
+    spec.image = url;
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+  }));
+  await Promise.all([audioBaAsset, audioDaAsset, audioGaAsset].map(async url => {
+    const response = await fetch(url);
+    if (!response.ok || (await response.arrayBuffer()).byteLength !== 28710) {
+      throw new Error("Missing or damaged syllable audio");
+    }
+  }));
+  const diagnostic = new URLSearchParams(location.search).get("diagnostic") === "1";
+  if (diagnostic) {
+    Object.assign(parsed.task_config, { total_blocks: 1, total_trials: 12, trial_per_block: 12 });
+  }
   const settings = TaskSettings.from_dict(parsed.task_config);
   const subInfo = new SubInfo(parsed.subform_config);
   const stimBank = new StimBank(parsed.stim_config);
-  const controller = Controller.from_dict(parsed.controller_config);
+  const controller = parsed.controller_config;
 
   settings.triggers = parsed.trigger_config;
   settings.controller = parsed.controller_config;
@@ -86,6 +111,7 @@ export async function run(root: HTMLElement): Promise<void> {
     subInfo,
     stimBank,
     buildTrials: (): CompiledTrial[] => {
+      settings.run_mode = diagnostic ? "qa" : settings.preview_mode === "demo" ? "demo" : "human";
       reset_trial_counter();
       const compiledTrials: CompiledTrial[] = [];
       const totalBlocks = Math.max(1, Number(settings.total_blocks ?? 1));
@@ -106,13 +132,12 @@ export async function run(root: HTMLElement): Promise<void> {
 
       for (let blockIndex = 0; blockIndex < totalBlocks; blockIndex += 1) {
         const blockId = `block_${blockIndex}`;
-        controller.start_block(blockIndex);
         compiledTrials.push(
           ...count_down({
             seconds: 3,
             block_id: blockId,
             trial_id_prefix: `countdown_${blockId}`,
-            stim: { color: "white", height: 3.5 }
+            stim: { color: "white", height: 56 }
           })
         );
 
@@ -125,21 +150,21 @@ export async function run(root: HTMLElement): Promise<void> {
           func: generate_mcgurk_conditions,
           args: [
             controller.syllables,
-            controller.incongruent_pairs.map((pair) => [...pair])
+            controller.incongruent_pairs
           ]
         });
 
         block.conditions.forEach((condition, trialIndex) => {
+          const spec = JSON.parse(condition) as TrialSpec;
           const trial = new TrialBuilder({
             trial_id: next_trial_id(),
             block_id: blockId,
             trial_index: trialIndex,
-            condition: String(condition)
+            condition: spec.condition
           });
-          run_trial(trial, String(condition), {
+          run_trial(trial, spec, {
             settings,
             stimBank,
-            controller,
             block_id: blockId,
             block_idx: blockIndex
           });
@@ -158,19 +183,11 @@ export async function run(root: HTMLElement): Promise<void> {
               "block_break",
               [
                 (_snapshot: TrialSnapshot, runtime: RuntimeView) => {
-                  const summary = summarizeBlock(runtime.getReducedRows(), blockId);
+                  const summary = summarize(runtime.getReducedRows(), blockId);
                   return stimBank.get_and_format("block_break", {
                     block_num: blockIndex + 1,
                     total_blocks: totalBlocks,
-                    total_trials: summary.total_trials,
-                    responded_trials: summary.responded_trials,
-                    response_rate: summary.response_rate,
-                    mean_rt_ms: summary.mean_rt_ms,
-                    fusion_rate: summary.fusion_rate,
-                    ba_rate: summary.ba_rate,
-                    da_rate: summary.da_rate,
-                    ga_rate: summary.ga_rate,
-                    incongruent_responded: summary.incongruent_responded
+                    ...summary
                   });
                 }
               ]
@@ -190,17 +207,9 @@ export async function run(root: HTMLElement): Promise<void> {
           "goodbye",
           [
             (_snapshot: TrialSnapshot, runtime: RuntimeView) => {
-              const summary = summarizeOverall(runtime.getReducedRows());
+              const summary = summarize(runtime.getReducedRows());
               return stimBank.get_and_format("good_bye", {
-                total_trials: summary.total_trials,
-                responded_trials: summary.responded_trials,
-                response_rate: summary.response_rate,
-                mean_rt_ms: summary.mean_rt_ms,
-                fusion_rate: summary.fusion_rate,
-                ba_rate: summary.ba_rate,
-                da_rate: summary.da_rate,
-                ga_rate: summary.ga_rate,
-                incongruent_responded: summary.incongruent_responded
+                ...summary
               });
             }
           ]
